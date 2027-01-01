@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Money Logbook</title><link rel="manifest" href="manifest.json">
+<style>
+/* Colours are named once here, then reused everywhere */
+:root{--bg:#e9f0ef;--card:#fff;--ink:#102a43;--dim:#52667a;--sea:#0b7a75;--buoy:#c2410c;--line:#c5d5d6;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1b26;--card:#152736;--ink:#e6eef2;--dim:#9db1bf;--sea:#4fc4ba;--buoy:#ff925c;--line:#2b4254;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;padding:0 12px 90px}
+h1,h2{font-family:Georgia,serif;margin:14px 0 8px}h1{font-size:1.5rem}h2{font-size:1.15rem}
+.card{background:var(--card);border-left:4px solid var(--sea);padding:12px;margin:8px 0}
+.big{font:700 2rem Georgia,serif}.dim{color:var(--dim);font-size:.85rem}.warn{color:var(--buoy)}
+.row{display:flex;justify-content:space-between;gap:8px;margin:3px 0}
+input,select,button{font:inherit;width:100%;padding:10px;margin:4px 0;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+button{background:var(--sea);color:var(--card);border:0;font-weight:700}
+button.small{width:auto;padding:5px 10px;font-size:.85rem}
+.bar{height:10px;background:var(--line)}.bar i{display:block;height:100%;background:var(--sea)}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:var(--card);border-top:1px solid var(--line)}
+nav button{background:none;color:var(--dim);margin:0;padding:14px 2px;font-size:.8rem}nav button.on{color:var(--sea);border-top:3px solid var(--sea)}
+svg{width:100%;height:auto}
+/* Journey, money-flow and calendar styles */
+.hero{background:linear-gradient(160deg,#0b3954,#0b7a75);color:#fff;padding:14px;margin:12px 0;border-radius:18px}
+.flow path{fill:none;stroke:var(--sea);stroke-dasharray:6 6;animation:run 1s linear infinite}
+@keyframes run{to{stroke-dashoffset:-12}} @media(prefers-reduced-motion:reduce){.flow path{animation:none}}
+.flow text{fill:var(--ink);font-size:11px}
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;text-align:center}
+.cal button{padding:8px 0;margin:0;background:var(--bg);color:var(--ink);font-weight:400}
+.cal button.sel{outline:3px solid var(--buoy)} .cal button b{display:block;color:var(--buoy);height:1em;line-height:.8}
+nav button{font-size:.68rem}.card{border-radius:12px}
+</style></head><body>
+<main id="app"></main><nav id="nav"></nav>
+<script>
+"use strict";
+// ---------- 1. Data: everything is kept in this browser ----------
+const KEY='logbook-v1';
+const GOALS={emg:['Emergency',420000,'2027-06-30'],ph1:['Phase 1',700000,'2028-04-30'],wed:['Wedding + Phase 2',2100000,'2029-06-30'],ret:['Retirement',300000000,'2056-12-31']};
+const TYPES={small:'Small cap fund',index:'Index / flexi fund',gold:'Gold fund or ETF',bond:'Listed bond',debt:'Debt / liquid fund',nre:'NRE deposit',save:'Savings account'};
+const PLAN=[6.3,10.2,11.3,19.9,29.8,41.2,54.3,75.4,99.7,128,160,196,238,285,339,401,471,550,640,742,858,989,1138,1306,1496,1711,1953,2228,2538,2888]; // plan, lakh, 2027-2056
+const empty=()=>({spend:[],plans:[],reviews:{},budget:{},salary:247100,hold:[],tx:[],cdc:[],snap:{},slab:0,nri:true});
+let D=empty();
+try{D=Object.assign(empty(),JSON.parse(localStorage.getItem(KEY))||{})}catch(e){}
+let tab='Home';
+const today=()=>new Date().toLocaleDateString('en-CA'); // date as YYYY-MM-DD
+const days=(a,b)=>(new Date(b)-new Date(a))/864e5;      // days between two dates
+const uid=()=>Math.random().toString(36).slice(2,9);
+const num=v=>Number(v)||0;
+const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';'); // stops typed text breaking the page
+const rs=v=>Math.abs(v)>=1e7?'₹'+(v/1e7).toFixed(2)+' Cr':Math.abs(v)>=1e5?'₹'+(v/1e5).toFixed(2)+' L':'₹'+Math.round(v).toLocaleString('en-IN');
+const pct=v=>v==null?'too early':(v*100).toFixed(1)+'%';
+const H=id=>D.hold.find(h=>h.id===id);
+function save(){ // store data, plus one snapshot per month for the graph
+  D.snap[today().slice(0,7)]=[total('cost'),total('value')];
+  try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){document.title='NOT SAVED - export a backup'}
+  draw();
+}
+// ---------- 2. Maths ----------
+// Lots: each purchase is a lot; selling removes the oldest first (FIFO)
+function lots(id){
+  let L=[];
+  D.tx.filter(t=>t.hid===id).sort((a,b)=>a.date.localeCompare(b.date)).forEach(t=>{
+    if(t.kind==='invest')L.push({date:t.date,cost:t.amt});
+    if(t.kind==='sell'){let c=t.cost;while(c>0&&L.length){let x=Math.min(c,L[0].cost);L[0].cost-=x;c-=x;if(L[0].cost<1)L.shift()}}
+  });
+  return L;
+}
+const cost=h=>lots(h.id).reduce((s,l)=>s+l.cost,0);
+const total=k=>D.hold.reduce((s,h)=>s+(k==='cost'?cost(h):h.value),0);
+// XIRR: the yearly rate at which all cash flows add up to zero (found by halving the range)
+function xirr(f){
+  if(f.length<2)return null;
+  f.sort((a,b)=>a[0].localeCompare(b[0]));
+  const t0=f[0][0];
+  if(days(t0,f[f.length-1][0])<90)return null;
+  const npv=r=>f.reduce((s,[d,a])=>s+a/Math.pow(1+r,days(t0,d)/365),0);
+  let lo=-0.99,hi=10;
+  if(npv(lo)*npv(hi)>0)return null;
+  for(let i=0;i<100;i++){let m=(lo+hi)/2;npv(lo)*npv(m)<=0?hi=m:lo=m}
+  return lo;
+}
+// Money out of your pocket is negative, money coming back is positive
+function flows(id){
+  const f=[];
+  D.tx.forEach(t=>{
+    if(id&&t.hid!==id)return;
+    if(t.kind==='invest'&&(id||!t.re))f.push([t.date,-t.amt]);
+    if(t.kind==='sell')f.push([t.date,t.amt]);
+    if(t.kind==='income'&&(id||t.to==='bank'||H(t.to)))f.push([t.date,t.amt]);
+    if(!id&&t.kind==='income'&&H(t.to))f.pop(); // reinvested income never left your portfolio
+  });
+  const v=id?H(id).value:total('value');
+  if(v)f.push([today(),v]);
+  return f;
+}
+// CAGR: uses the average age of your money; shown only after one year
+function cagr(list){
+  let c=0,w=0,v=0;
+  list.forEach(h=>{v+=h.value;lots(h.id).forEach(l=>{c+=l.cost;w+=l.cost*days(l.date,today())})});
+  return c&&w/c>365?Math.pow(v/c,365/(w/c))-1:null;
+}
+// ---------- 3. Tax if you sell (estimate, today's rules) ----------
+function exit(h,amt,load){
+  amt=Math.min(amt,h.value);
+  const ratio=cost(h)/(h.value||1);
+  let left=amt*ratio,lg=0,sg=0; // cost being sold, long-term gain, short-term gain
+  for(const l of lots(h.id)){
+    const c=Math.min(left,l.cost);if(c<=0)break;left-=c;
+    const gain=c/(ratio||1)-c;
+    days(l.date,today())>365?lg+=gain:sg+=gain;
+  }
+  const eq=h.type==='small'||h.type==='index',fee=amt*load/100,slab=D.slab/100;
+  let tax=0,tds=0;
+  if(eq){tax=Math.max(0,lg-125000)*.125+Math.max(0,sg)*.2;tds=Math.max(0,lg-125000)*.125+Math.max(0,sg)*.2}
+  else if(h.type==='gold'||h.type==='bond'){tax=Math.max(0,lg)*.125+Math.max(0,sg)*slab;tds=Math.max(0,lg)*.125+Math.max(0,sg)*.3}
+  else if(h.type==='debt'){tax=Math.max(0,lg+sg)*slab;tds=Math.max(0,lg+sg)*.3}
+  else if(h.type==='save'){tax=Math.max(0,lg+sg)*slab}
+  tax*=1.04;tds=D.nri?tds*1.04:0; // add 4% cess
+  return{amt,gain:lg+sg,fee,tax,tds,now:amt-fee-Math.max(tax,tds),net:amt-fee-tax};
+}
+// ---------- 4. Screens ----------
+const card=h=>'<div class="card">'+h+'</div>';
+const row=(a,b)=>'<div class="row"><span>'+a+'</span><b>'+b+'</b></div>';
+const opts=(o,sel)=>Object.entries(o).map(([k,v])=>`<option value="${k}" ${k===sel?'selected':''}>${esc(Array.isArray(v)?v[0]:v)}</option>`).join('');
+const holds=()=>Object.fromEntries(D.hold.map(h=>[h.id,h.name]));
+function graph(){ // two lines: money put in (dashed) and current value
+  const k=Object.keys(D.snap).sort();
+  if(k.length<2)return '<p class="dim">Your graph appears after two months of entries.</p>';
+  const max=Math.max(...k.flatMap(m=>D.snap[m]))||1;
+  const line=i=>k.map((m,x)=>(x*320/(k.length-1))+','+(140-D.snap[m][i]/max*130)).join(' ');
+  return `<svg viewBox="0 0 320 145"><polyline fill="none" stroke="var(--dim)" stroke-dasharray="5" stroke-width="2" points="${line(0)}"/><polyline fill="none" stroke="var(--sea)" stroke-width="3" points="${line(1)}"/></svg><p class="dim">Dashed: put in. Solid: value. ${k[0]} to ${k[k.length-1]}</p>`;
+}
+const bar=(label,v,t)=>row(label,rs(v)+(t?' of '+rs(t):''))+`<div class="bar"><i style="width:${Math.min(100,t?v/t*100:0)}%"></i></div>`;
+const V={
+Home(){
+  const c=total('cost'),v=total('value'),inc=D.tx.filter(t=>t.kind==='income').reduce((s,t)=>s+t.amt,0);
+  const ret=D.hold.filter(h=>h.goal==='ret').reduce((s,h)=>s+h.value,0),y=new Date().getFullYear();
+  const plan=PLAN[Math.max(0,Math.min(29,y-2027))]*1e5;
+  const by=Object.entries(TYPES).map(([k,n])=>[n,D.hold.filter(h=>h.type===k).reduce((s,h)=>s+h.value,0)]).filter(x=>x[1]);
+  const small=D.hold.filter(h=>h.type==='small').reduce((s,h)=>s+h.value,0);
+  return '<h1>Money Logbook</h1>'+card(`<div class="dim">Portfolio value</div><div class="big">${rs(v)}</div>`+row('Put in',rs(c))+row('Unrealised gain',rs(v-c))+row('Interest received',rs(inc))+row('XIRR',pct(xirr(flows())))+row('CAGR',pct(cagr(D.hold))))+
+  card('<h2>On course?</h2>'+bar('Retirement vs '+Math.max(2027,y)+' year-end plan',ret,plan)+(v&&small/v>.3?`<p class="warn">Small cap is ${pct(small/v)} of your money. Your limit is 30%.</p>`:''))+
+  card('<h2>Growth</h2>'+graph())+card('<h2>Where it sits</h2>'+(by.map(([n,x])=>bar(n,x,v)).join('')||'<p class="dim">Add your first holding under Holdings.</p>'));
+},
+Holdings(){
+  return '<h1>Holdings</h1>'+D.hold.map(h=>card(`<h2>${esc(h.name)}</h2><div class="dim">${TYPES[h.type]}, for ${GOALS[h.goal][0]}</div>`+row('Put in',rs(cost(h)))+row('Value',rs(h.value))+row('XIRR',pct(xirr(flows(h.id))))+row('CAGR',pct(cagr([h])))+row('Payouts go to',h.to==='bank'?'Bank':esc(H(h.to)?.name||'Bank'))+
+    `<input type="number" id="v${h.id}" placeholder="New current value from your statement"><button class="small" data-act="val" data-id="${h.id}">Update value</button> <button class="small" data-act="del" data-id="${h.id}">Delete</button>`)).join('')+
+  card(`<h2>Add a holding</h2><input id="hn" placeholder="Name of fund or bond"><select id="ht">${opts(TYPES)}</select><select id="hg">${opts(GOALS,'ret')}</select><label class="dim">Payouts go to<select id="hto"><option value="bank">Bank</option>${opts(holds())}</select></label>
+  <label class="dim">Next payout or SIP date<input type="date" id="hd"></label><input type="number" id="ha" placeholder="Expected amount"><select id="he"><option value="1">Every month</option><option value="3">Every 3 months</option><option value="0">Once</option></select><button data-act="add">Add holding</button>`);
+},
+Log(){
+  return '<h1>Log money</h1>'+(D.hold.length?card(`<select id="th">${opts(holds())}</select><select id="tk"><option value="invest">I invested (SIP or lump sum)</option><option value="income">I received interest or payout</option><option value="sell">I sold or took out</option></select><input type="number" id="ta" placeholder="Amount in rupees"><input type="date" id="td" value="${today()}"><button data-act="log">Save entry</button><p class="dim">Interest follows the holding's "payouts go to" choice. Enter the amount actually credited, after TDS.</p>`):card('Add a holding first.'))+
+  card('<h2>Recent entries</h2>'+(D.tx.slice(-25).reverse().map(t=>row(t.date+' '+esc(H(t.hid)?.name||'')+' ('+(t.re?'reinvested':t.kind)+')',rs(t.amt)+` <button class="small" data-act="undo" data-id="${t.id}">✕</button>`)).join('')||'<p class="dim">Nothing yet.</p>'));
+},
+Goals(){
+  return '<h1>Goals</h1>'+Object.entries(GOALS).map(([k,[n,t,d]])=>{
+    const v=D.hold.filter(h=>h.goal===k).reduce((s,h)=>s+h.value,0),m=Math.max(1,days(today(),d)/30.4),r=(k==='ret'?.11:.06)/12;
+    const need=Math.max(0,(t-v*Math.pow(1+r,m))*r/(Math.pow(1+r,m)-1));
+    return card(bar(n,v,t)+`<p class="dim">By ${d}: put in about ${rs(need)} a month (assumes ${k==='ret'?11:6}% a year, before tax).</p>`)}).join('');
+},
+Exit(){
+  return '<h1>If I take it out</h1>'+card(`<select id="xh">${opts(holds())}</select><input type="number" id="xa" placeholder="Amount (blank = everything)"><input type="number" id="xl" placeholder="Exit load %, if any"><label class="dim">Your slab on Indian income %<input type="number" id="slab" value="${D.slab}"></label><button data-act="exit">Calculate</button><div id="out"></div>`)+'<p class="dim">Estimate only. Ignores surcharge, losses and gold fund-of-fund holding periods. Tax rules change; check with a CA.</p>';
+},
+More(){
+  const due=D.hold.filter(h=>h.next).sort((a,b)=>a.next.localeCompare(b.next));
+  const now=new Date(),fy=now.getMonth()>2?now.getFullYear():now.getFullYear()-1,a=fy+'-04-01',b=(fy+1)+'-03-31';
+  let sea=0;D.cdc.forEach(([on,off])=>{const s=on>a?on:a,e=(off||today())<b?(off||today()):b;if(e>=s)sea+=days(s,e)+1});
+  return '<h1>Reminders</h1>'+card(due.map(h=>`<div class="${h.next<=today()?'warn':''}">`+row(h.next+' '+esc(h.name),rs(h.due))+'</div>'+`<button class="small" data-act="done" data-id="${h.id}">Done, move to next date</button>`).join('')||'<p class="dim">No dates yet.</p>')+
+  '<button data-act="ics">Add all to my phone calendar</button>'+
+  card('<h2>Days at sea, '+fy+'-'+String(fy+1).slice(2)+'</h2>'+bar('Counted',0,0).replace('₹0',Math.round(sea)+' of 182 days').replace('width:0%',`width:${Math.min(100,sea/1.82)}%`)+`<label class="dim">Sign-on<input type="date" id="on"></label><label class="dim">Sign-off (blank if on board)<input type="date" id="off"></label><button data-act="cdc">Add voyage</button>`+D.cdc.map(([x,y],i)=>row(x+' to '+(y||'now'),`<button class="small" data-act="uncdc" data-id="${i}">✕</button>`)).join('')+'<p class="dim">A guide only. A CA should confirm your status.</p>')+
+  card('<h2>Backup</h2><p class="dim">Your data lives only on this phone. Export after every month.</p><button data-act="export">Export backup</button><input type="file" id="imp" accept=".json">');
+}};
+function draw(){
+  document.getElementById('app').innerHTML=V[tab]();
+  document.getElementById('nav').innerHTML=['Home','Budget','Planner','Log','Holdings','Goals','Review','Exit','More'].filter(k=>V[k]).map(k=>`<button data-tab="${k}" class="${k===tab?'on':''}">${k}</button>`).join('');
+}
+// ---------- 5. Buttons ----------
+const g=id=>document.getElementById(id)?.value||'';
+function add(hid,kind,amt,date,extra){D.tx.push(Object.assign({id:uid(),hid,kind,amt,date},extra))}
+function download(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text]));a.download=name;a.click()}
+const next=(d,m)=>{const x=new Date(d+'T12:00'),day=x.getDate();x.setDate(1);x.setMonth(x.getMonth()+m);x.setDate(Math.min(day,new Date(x.getFullYear(),x.getMonth()+1,0).getDate()));return x.toLocaleDateString('en-CA')};
+const act={
+  add(){if(!g('hn'))return;D.hold.push({id:uid(),name:g('hn'),type:g('ht'),goal:g('hg'),to:g('hto'),value:0,next:g('hd'),due:num(g('ha')),every:num(g('he'))})},
+  val(id){if(g('v'+id)!=='')H(id).value=num(g('v'+id))},
+  del(id){if(!confirm('Delete this holding and its entries?'))return;D.tx=D.tx.filter(t=>t.hid!==id);D.hold=D.hold.filter(h=>h.id!==id)},
+  log(){
+    const h=H(g('th')),k=g('tk'),date=g('td')||today();let a=num(g('ta'));if(a<=0)return;
+    const ref=uid(); // links entries made together, so ✕ can undo them
+    if(k==='invest'){add(h.id,k,a,date,{ref});h.value+=a}
+    if(k==='sell'){a=Math.min(a,h.value);add(h.id,k,a,date,{ref,cost:cost(h)*a/h.value});h.value-=a}
+    if(k==='income'){add(h.id,k,a,date,{ref,to:h.to});const to=H(h.to);if(to){add(to.id,'invest',a,date,{ref,re:true});to.value+=a}}
+  },
+  undo(id){
+    const ref=D.tx.find(t=>t.id===id).ref;
+    D.tx.filter(t=>t.ref===ref).forEach(t=>{const h=H(t.hid);if(!h)return;if(t.kind==='invest')h.value=Math.max(0,h.value-t.amt);if(t.kind==='sell')h.value+=t.amt});
+    D.tx=D.tx.filter(t=>t.ref!==ref);
+  },
+  done(id){const h=H(id);h.next=h.every?next(h.next,h.every):''},
+  cdc(){if(g('on'))D.cdc.push([g('on'),g('off')])},
+  uncdc(i){D.cdc.splice(i,1)},
+  exit(){
+    D.slab=num(g('slab'));const h=H(g('xh'));if(!h)return;
+    const x=exit(h,g('xa')?num(g('xa')):h.value,num(g('xl')));
+    document.getElementById('out').innerHTML=row('You sell',rs(x.amt))+row('Gain inside it',rs(x.gain))+row('Exit load',rs(x.fee))+row('Actual tax',rs(x.tax))+row('TDS cut first',rs(x.tds))+row('Lands in bank now',rs(x.now))+row('After refund or balance tax',rs(x.net));
+    return true; // keep the result on screen
+  },
+  ics(){ // calendar file: your phone then reminds you, even offline
+    const ev=D.hold.filter(h=>h.next).map(h=>['BEGIN:VEVENT','UID:'+h.id+'@logbook','DTSTAMP:'+today().replace(/-/g,'')+'T000000Z','DTSTART;VALUE=DATE:'+h.next.replace(/-/g,''),h.every?'RRULE:FREQ=MONTHLY;INTERVAL='+h.every:'','SUMMARY:Money: '+h.name.replace(/[,;\\]/g,' '),'BEGIN:VALARM','TRIGGER:PT9H','ACTION:DISPLAY','DESCRIPTION:Money reminder','END:VALARM','END:VEVENT'].filter(Boolean).join('\r\n'));
+    download('money-reminders.ics',['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//logbook//EN',...ev,'END:VCALENDAR'].join('\r\n'));return true;
+  },
+  export(){download('logbook-backup-'+today()+'.json',JSON.stringify(D));return true}
+};
+document.addEventListener('click',e=>{
+  const t=e.target.dataset;
+  if(t.tab){tab=t.tab;draw()}
+  if(t.act&&!act[t.act](t.id))save();
+});
+document.addEventListener('change',e=>{ // restore a backup file
+  if(e.target.id!=='imp'||!e.target.files[0])return;
+  e.target.files[0].text().then(s=>{const x=JSON.parse(s);if(Array.isArray(x.hold)&&confirm('Replace current data with this backup?')){D=Object.assign(empty(),x);save()}}).catch(()=>alert('That file is not a logbook backup.'));
+});
+// ---------- 6. Journey, budget, planner and review (version 2) ----------
+// Each pot: [monthly plan in rupees, is it spending (true) or saving/investing (false)]
+const POTS={'House':[65000,true],'Vacation':[40000,true],'Insurance':[8600,true],'Other':[0,true],'Wedding + Phase 2':[75000,false],'Phase 1':[8500,false],'Equity':[25000,false],'Gold':[10000,false],'Bonds':[15000,false]};
+const plan=p=>D.budget[p]??POTS[p][0];          // your own figure, or the default
+let month=today().slice(0,7), day=today();       // what the screens are showing
+// What actually happened in one month, pot by pot
+function actual(m){
+  const a={};Object.keys(POTS).forEach(p=>a[p]=0);
+  D.spend.filter(x=>x.date.startsWith(m)).forEach(x=>a[x.pot]+=x.amt);   // spending you typed in
+  D.tx.filter(t=>t.kind==='invest'&&!t.re&&t.date.startsWith(m)).forEach(t=>{ // investments from the Log tab
+    const h=H(t.hid);if(!h)return;
+    const p=h.goal==='wed'?'Wedding + Phase 2':h.goal==='ph1'?'Phase 1':{small:'Equity',index:'Equity',gold:'Gold',bond:'Bonds',debt:'Bonds'}[h.type];
+    if(p)a[p]+=t.amt;
+  });
+  return a;
+}
+const sum=(a,spending)=>Object.keys(POTS).filter(p=>POTS[p][1]===spending).reduce((s,p)=>s+a[p],0);
+const monthPick=()=>`<input type="month" id="month" value="${month}">`;
+// The voyage: your milestones as ports on a route
+const PORTS=[[2027,'Build the cushion'],[2028,'Phase 1'],[2029,'Phase 2 and wedding'],[2032,'Family grows'],[2034,'Chief Officer'],[2038,'Master'],[2056,'Home harbour']];
+function voyage(){
+  const y=new Date().getFullYear(),v=total('value'),goal=GOALS.ret[1],ret=D.hold.filter(h=>h.goal==='ret').reduce((s,h)=>s+h.value,0);
+  const nextPort=PORTS.find(p=>p[0]>y)||PORTS[PORTS.length-1];
+  return `<div class="hero"><div>Your voyage so far</div><div class="big">${rs(v)}</div><div>${(ret/goal*100).toFixed(2)}% of the way to ₹30 Cr. Next port: ${nextPort[1]} (${nextPort[0]})</div></div>`+
+  card('<h2>Route</h2>'+PORTS.map(([py,n])=>`<div class="row"><span>${py<y?'✅':py===y?'⛵':'⚓'} ${n}</span><b>${py}</b></div>`).join(''));
+}
+// Money flowing out of salary into each pot: thicker line means more money
+function flowChart(){
+  const a=actual(month),names=Object.keys(POTS).filter(p=>plan(p)||a[p]),h=names.length*36,max=Math.max(1,...names.map(p=>a[p]||plan(p)));
+  return `<svg class="flow" viewBox="0 0 340 ${h}"><text x="0" y="${h/2}">Salary</text>`+names.map((p,i)=>{
+    const y=i*36+18;
+    return `<path d="M45 ${h/2} C100 ${h/2} 100 ${y} 160 ${y}" stroke-width="${2+10*(a[p]||plan(p))/max}" opacity="${a[p]?1:.35}"/><text x="168" y="${y-2}">${p}</text><text x="168" y="${y+11}">${rs(a[p])} of ${rs(plan(p))}</text>`;
+  }).join('')+'</svg><p class="dim">Faint lines: nothing logged yet this month.</p>';
+}
+V.Budget=()=>{
+  const a=actual(month),spent=sum(a,true),saved=sum(a,false);
+  return '<h1>Where my money goes</h1>'+monthPick()+card(row('Salary planned',rs(D.salary))+row('Spent',rs(spent))+row('Saved and invested',rs(saved))+row('Not yet used',rs(D.salary-spent-saved)))+card(flowChart())+
+  card('<h2>Pots</h2>'+Object.keys(POTS).map(p=>bar(p,a[p],plan(p))+(POTS[p][1]&&a[p]>plan(p)?`<p class="warn">Over by ${rs(a[p]-plan(p))}</p>`:'')).join(''))+
+  card(`<h2>I spent money</h2><select id="sp">${Object.keys(POTS).filter(p=>POTS[p][1]).map(p=>`<option>${p}</option>`).join('')}</select><input type="number" id="sa" placeholder="Amount"><input type="date" id="sd" value="${today()}"><input id="sn" placeholder="What was it for?"><button data-act="spend">Save spending</button>`+
+  D.spend.filter(x=>x.date.startsWith(month)).map(x=>row(x.date.slice(8)+' '+x.pot+' '+esc(x.note||''),rs(x.amt)+` <button class="small" data-act="unspend" data-id="${x.id}">✕</button>`)).join(''))+
+  card(`<h2>Change my plan</h2><label class="dim">Salary<input type="number" id="b_salary" value="${D.salary}"></label>`+Object.keys(POTS).map((p,i)=>`<label class="dim">${p}<input type="number" id="b${i}" value="${plan(p)}"></label>`).join('')+'<button data-act="budget">Save plan</button>');
+};
+// Everything that happens on one date
+function events(d){
+  const e=[];
+  D.hold.filter(h=>h.next===d).forEach(h=>e.push('Payout or SIP: '+esc(h.name)+' '+rs(h.due)));
+  D.plans.filter(p=>p.date===d).forEach(p=>e.push(`<button class="small" data-act="tick" data-id="${p.id}">${p.done?'✅':'⬜'}</button> ${esc(p.text)} <button class="small" data-act="unplan" data-id="${p.id}">✕</button>`));
+  D.spend.filter(x=>x.date===d).forEach(x=>e.push('Spent '+rs(x.amt)+' on '+x.pot));
+  D.tx.filter(t=>t.date===d).forEach(t=>e.push((t.re?'reinvested':t.kind)+' '+rs(t.amt)+' '+esc(H(t.hid)?.name||'')));
+  return e;
+}
+V.Planner=()=>{
+  const [y,m]=month.split('-').map(Number),blank=(new Date(y,m-1,1).getDay()+6)%7,n=new Date(y,m,0).getDate();
+  let cells=['M','T','W','T','F','S','S'].map(x=>`<span class="dim">${x}</span>`).join('')+'<span></span>'.repeat(blank);
+  for(let i=1;i<=n;i++){const d=month+'-'+String(i).padStart(2,'0');cells+=`<button class="${d===day?'sel':''}" data-act="pick" data-id="${d}">${i}<b>${events(d).length?'•':''}</b></button>`}
+  const open=D.plans.filter(p=>!p.done).sort((a,b)=>a.date.localeCompare(b.date));
+  return '<h1>Planner</h1>'+monthPick()+card(`<div class="cal">${cells}</div>`)+
+  card(`<h2>${day}</h2>`+(events(day).map(x=>`<p>${x}</p>`).join('')||'<p class="dim">Nothing on this day.</p>')+'<input id="pt" placeholder="Plan something, e.g. pay insurance"><button data-act="plan">Add to this day</button>')+
+  card('<h2>To do next</h2>'+(open.slice(0,8).map(p=>row(p.date,esc(p.text))).join('')||'<p class="dim">All clear.</p>'));
+};
+V.Review=()=>{
+  const a=actual(month),spent=sum(a,true),saved=sum(a,false),rate=D.salary?saved/D.salary*100:0;
+  const over=Object.keys(POTS).filter(p=>POTS[p][1]&&a[p]>plan(p)),missed=Object.keys(POTS).filter(p=>!POTS[p][1]&&a[p]<plan(p));
+  return '<h1>Monthly review</h1>'+monthPick()+card(`<div class="dim">Saved and invested</div><div class="big">${rate.toFixed(0)}% of salary</div>`+row('Planned',(Object.keys(POTS).filter(p=>!POTS[p][1]).reduce((s,p)=>s+plan(p),0)/(D.salary||1)*100).toFixed(0)+'%')+row('Spent',rs(spent))+row('Months reviewed',Object.keys(D.reviews).length))+
+  card('<h2>Needs attention</h2>'+(over.map(p=>`<p class="warn">${p} went over plan.</p>`).join('')+missed.map(p=>`<p>${p}: ${rs(plan(p)-a[p])} still to put in.</p>`).join('')||'<p>Every pot is on plan. Well done.</p>'))+
+  card(`<h2>My note</h2><input id="rv" value="${esc(D.reviews[month]||'')}" placeholder="What went well? What will I change?"><button data-act="review">Save review</button>`);
+};
+const home=V.Home;
+V.Home=()=>voyage()+card('<h2>This month\'s money flow</h2>'+flowChart())+home().replace('<h1>Money Logbook</h1>','');
+// New buttons
+Object.assign(act,{
+  spend(){const a=num(g('sa'));if(a>0)D.spend.push({id:uid(),pot:g('sp'),amt:a,date:g('sd')||today(),note:g('sn')})},
+  unspend(id){D.spend=D.spend.filter(x=>x.id!==id)},
+  budget(){D.salary=num(g('b_salary'));Object.keys(POTS).forEach((p,i)=>D.budget[p]=num(g('b'+i)))},
+  pick(d){day=d;draw();return true},
+  plan(){if(g('pt'))D.plans.push({id:uid(),date:day,text:g('pt'),done:false})},
+  tick(id){const p=D.plans.find(x=>x.id===id);p.done=!p.done},
+  unplan(id){D.plans=D.plans.filter(x=>x.id!==id)},
+  review(){D.reviews[month]=g('rv')}
+});
+document.addEventListener('change',e=>{if(e.target.id==='month'&&e.target.value){month=e.target.value;day=month+'-01';draw()}});
+draw();
+// Offline support when hosted on GitHub Pages
+if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js');
+</script></body></html>
